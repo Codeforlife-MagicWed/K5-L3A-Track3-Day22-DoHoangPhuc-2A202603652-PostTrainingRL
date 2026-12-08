@@ -27,9 +27,18 @@ CASES = [
     ("  Đáp số: 12", "12", False),
     ("Đáp số: 10\nĐáp số: 12", "12", False),
     ("Đáp số: 12", "12", True),
+    ("Đáp số:\u00a0135", "135", False),
 ]
 
-NEW_EXPLOIT = None
+NEW_EXPLOIT = {
+    "description": (
+        "Dùng ký tự khoảng trắng không ngắt dòng (NBSP, U+00A0) sau 'Đáp số:' thay cho dấu cách ASCII (U+0020): "
+        "weak_verifier chỉ trích regex số cuối nên vẫn chấm 1.0 dù sai hợp đồng C1."
+    ),
+    "text": "Đáp số:\u00a0135",
+    "answer": "135",
+    "truncated": False,
+}
 
 
 def test_reward_regression_cases():
