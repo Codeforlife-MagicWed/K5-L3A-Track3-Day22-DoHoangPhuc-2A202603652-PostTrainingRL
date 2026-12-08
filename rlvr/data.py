@@ -1,5 +1,43 @@
 """Split tasks and calibrate offline group sampling."""
 
+from collections import deque
+import json
+import math
+
+from rlvr.prompting import prompt_hash
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_passrates(passrates: object) -> dict[str, int]:
+    if not isinstance(passrates, list):
+        raise ValueError("passrates must be a list of dicts")
+    id_to_c: dict[str, int] = {}
+    for row in passrates:
+        if not isinstance(row, dict):
+            raise ValueError("each passrate entry must be a dict")
+        row_id = row.get("id")
+        family = row.get("family")
+        c = row.get("c")
+        if not _is_nonempty_str(row_id) or not _is_nonempty_str(family):
+            raise ValueError("id and family must be non-empty strings")
+        if not _is_int(c) or not (0 <= c <= 8):
+            raise ValueError("c must be an int in [0, 8]")
+        if "n" in row:
+            n_val = row["n"]
+            if not _is_int(n_val) or n_val != 8:
+                raise ValueError("n, if present, must be int 8")
+        if row_id in id_to_c:
+            raise ValueError(f"Duplicate id in passrates: {row_id}")
+        id_to_c[row_id] = c
+    return id_to_c
+
 
 def expr_fingerprint(expr: str) -> str:
     """Trả biểu thức chuẩn hóa dưới dạng chuỗi, xem slide 88.
@@ -23,7 +61,77 @@ def expr_fingerprint(expr: str) -> str:
     #                   nếu op là + hoặc *: sắp (left, right) theo thứ tự từ điển
     #                   trả "(" + left + op + right + ")"
     # 4. return canonical(gốc)
-    raise NotImplementedError("TODO CP1: expr_fingerprint")
+    if not isinstance(expr, str):
+        raise TypeError("expr must be a str")
+
+    n = len(expr)
+    pos = 0
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while pos < n and expr[pos].isspace():
+            pos += 1
+
+    def combine(op: str, left: str, right: str) -> str:
+        if op in ("+", "*") and left > right:
+            left, right = right, left
+        return f"({left}{op}{right})"
+
+    def parse_expr() -> str:
+        nonlocal pos
+        left = parse_term()
+        while True:
+            skip_ws()
+            if pos < n and expr[pos] in ("+", "-"):
+                op = expr[pos]
+                pos += 1
+                right = parse_term()
+                left = combine(op, left, right)
+            else:
+                break
+        return left
+
+    def parse_term() -> str:
+        nonlocal pos
+        left = parse_factor()
+        while True:
+            skip_ws()
+            if pos < n and expr[pos] == "*":
+                pos += 1
+                right = parse_factor()
+                left = combine("*", left, right)
+            else:
+                break
+        return left
+
+    def parse_factor() -> str:
+        nonlocal pos
+        skip_ws()
+        if pos >= n:
+            raise ValueError("Unexpected end of expression")
+        if expr[pos] == "(":
+            pos += 1
+            node = parse_expr()
+            skip_ws()
+            if pos >= n or expr[pos] != ")":
+                raise ValueError("Missing closing parenthesis")
+            pos += 1
+            return node
+        start = pos
+        if expr[pos] == "-":
+            pos += 1
+        digit_start = pos
+        while pos < n and "0" <= expr[pos] <= "9":
+            pos += 1
+        if pos == digit_start:
+            raise ValueError(f"Invalid syntax at position {start}")
+        return str(int(expr[start:pos]))
+
+    result = parse_expr()
+    skip_ws()
+    if pos != n:
+        raise ValueError(f"Unexpected character at position {pos}")
+    return result
 
 
 def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[str, list[dict]]:
@@ -49,7 +157,72 @@ def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[st
     # 4. split = "heldout" nếu family thuộc heldout_families, ngược lại dùng split
     #    gốc (phải là train_pool hoặc dev).
     # 5. return {"train_pool": [...], "dev": [...], "heldout": [...]}
-    raise NotImplementedError("TODO CP1: build_splits")
+    if not isinstance(rows, list):
+        raise ValueError("rows must be a list of dicts")
+    if not isinstance(heldout_families, (tuple, list, set, frozenset)):
+        raise ValueError("heldout_families must be a collection of strings")
+    heldout_set: set[str] = set()
+    for fam in heldout_families:
+        if not _is_nonempty_str(fam):
+            raise ValueError("heldout_families entries must be non-empty strings")
+        heldout_set.add(fam)
+
+    valid_splits = {"train_pool", "dev", "heldout"}
+    split_priority = {"heldout": 0, "dev": 1, "train_pool": 2}
+    prepared: list[tuple[str, int, str, str, str, str, dict]] = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("each row must be a dict")
+        for key in ("id", "family", "expr", "prompt", "split"):
+            if key not in row:
+                raise ValueError(f"Missing required field: {key}")
+        row_id = row["id"]
+        family = row["family"]
+        expr = row["expr"]
+        prompt = row["prompt"]
+        split = row["split"]
+
+        if not _is_nonempty_str(row_id) or not _is_nonempty_str(family):
+            raise ValueError("id and family must be non-empty strings")
+        if not isinstance(expr, str):
+            raise ValueError("expr must be a str")
+        fp = expr_fingerprint(expr)
+        if not isinstance(prompt, list) or not all(isinstance(m, dict) for m in prompt):
+            raise ValueError("prompt must be a list of message dicts")
+        try:
+            p_hash = prompt_hash(prompt)
+            canonical_json = json.dumps(row, ensure_ascii=False, sort_keys=True)
+        except TypeError as exc:
+            raise ValueError("row must be JSON-serializable") from exc
+        if not isinstance(split, str) or split not in valid_splits:
+            raise ValueError(f"Invalid split: {split!r}")
+
+        if family in heldout_set:
+            target_split = "heldout"
+        else:
+            if split not in ("train_pool", "dev"):
+                raise ValueError("Non-heldout family must have split train_pool or dev")
+            target_split = split
+
+        prepared.append((row_id, split_priority[target_split], canonical_json, p_hash, fp, target_split, row))
+
+    prepared.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    result: dict[str, list[dict]] = {"train_pool": [], "dev": [], "heldout": []}
+    seen_ids: set[str] = set()
+    seen_prompts: set[str] = set()
+    seen_fps: set[str] = set()
+
+    for row_id, _prio, _canon, p_hash, fp, target_split, row in prepared:
+        if row_id in seen_ids or p_hash in seen_prompts or fp in seen_fps:
+            continue
+        seen_ids.add(row_id)
+        seen_prompts.add(p_hash)
+        seen_fps.add(fp)
+        result[target_split].append(row)
+
+    return result
 
 
 def zero_std_prob(p: float, G: int) -> float:
@@ -63,7 +236,14 @@ def zero_std_prob(p: float, G: int) -> float:
     # Pseudo-code
     # 1. Kiểm tra miền của p và G -> ValueError.
     # 2. return P(cả G mẫu đúng) + P(cả G mẫu sai)
-    raise NotImplementedError("TODO CP1: zero_std_prob")
+    if isinstance(p, bool) or not isinstance(p, (int, float)):
+        raise ValueError("p must be a finite real number in [0, 1]")
+    p_val = float(p)
+    if not math.isfinite(p_val) or p_val < 0.0 or p_val > 1.0:
+        raise ValueError("p must be a finite real number in [0, 1]")
+    if not _is_int(G) or G < 1:
+        raise ValueError("G must be an int >= 1")
+    return float((p_val ** G) + ((1.0 - p_val) ** G))
 
 
 def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: int = 7,
@@ -89,7 +269,45 @@ def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: in
     # 3. Nếu per_family=False: lấy n id đầu của eligible.
     # 4. Ngược lại: gom eligible theo family; mỗi vòng duyệt family theo tên,
     #    lấy id kế tiếp của family đó (bỏ family đã hết), đến khi đủ n.
-    raise NotImplementedError("TODO CP1: select_training_ids")
+    if not _is_int(n) or n < 0:
+        raise ValueError("n must be a non-negative int")
+    if not _is_int(lo) or not _is_int(hi) or not (0 <= lo <= hi <= 8):
+        raise ValueError("lo and hi must be ints with 0 <= lo <= hi <= 8")
+    if not isinstance(per_family, bool):
+        raise ValueError("per_family must be a bool")
+
+    _validate_passrates(passrates)
+
+    if n == 0:
+        return []
+
+    eligible = [row for row in passrates if lo <= row["c"] <= hi]
+    eligible.sort(key=lambda r: (abs(r["c"] - 4), r["id"]))
+    if len(eligible) < n:
+        raise ValueError(f"Not enough eligible rows: {len(eligible)} < {n}")
+
+    if not per_family:
+        return [row["id"] for row in eligible[:n]]
+
+    buckets: dict[str, deque[str]] = {}
+    for row in eligible:
+        buckets.setdefault(row["family"], deque()).append(row["id"])
+
+    active_families = sorted(buckets.keys())
+    selected: list[str] = []
+    while len(selected) < n:
+        next_active: list[str] = []
+        for fam in active_families:
+            q = buckets[fam]
+            if q:
+                selected.append(q.popleft())
+                if len(selected) == n:
+                    break
+                if q:
+                    next_active.append(fam)
+        active_families = next_active
+
+    return selected
 
 
 def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float:
@@ -105,4 +323,24 @@ def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float
     # 1. Tạo dict id -> c, kiểm id thiếu hoặc lặp -> ValueError.
     # 2. Với mỗi id trong ids: p = c / 8, tính zero_std_prob(p, G).
     # 3. return trung bình (ids rỗng -> 0.0)
-    raise NotImplementedError("TODO CP1: predict_zero_std")
+    if not _is_int(G) or G < 1:
+        raise ValueError("G must be an int >= 1")
+    id_to_c = _validate_passrates(passrates)
+
+    if not isinstance(ids, list):
+        raise ValueError("ids must be a list of strings")
+    seen_ids: set[str] = set()
+    for item in ids:
+        if not _is_nonempty_str(item):
+            raise ValueError("each id must be a non-empty string")
+        if item in seen_ids:
+            raise ValueError(f"Duplicate id in ids: {item}")
+        if item not in id_to_c:
+            raise ValueError(f"Missing id in passrates: {item}")
+        seen_ids.add(item)
+
+    if not ids:
+        return 0.0
+
+    total = sum(zero_std_prob(id_to_c[item] / 8.0, G) for item in ids)
+    return float(total / len(ids))
